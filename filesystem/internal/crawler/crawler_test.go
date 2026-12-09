@@ -12,6 +12,7 @@ import (
 
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/tmpfiles"
 )
 
 func TestScanQueuesColdFileAndSkipsHotFile(t *testing.T) {
@@ -57,6 +58,7 @@ func TestScanQueuesColdFileAndSkipsHotFile(t *testing.T) {
 		pending.NewPaths(),
 		&stats,
 		slog.New(slog.DiscardHandler),
+		testTmpCleaner(&cfg, root),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -107,6 +109,7 @@ func TestScanProcessesRecursiveLayoutWithTwoCharacterBucket(t *testing.T) {
 		pending.NewPaths(),
 		&stats,
 		slog.New(slog.DiscardHandler),
+		testTmpCleaner(&cfg, root),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -117,6 +120,64 @@ func TestScanProcessesRecursiveLayoutWithTwoCharacterBucket(t *testing.T) {
 	}
 	if got := <-fileQueue; got != coldFile {
 		t.Fatalf("queued %q, want %q", got, coldFile)
+	}
+}
+
+func TestScanCleansStaleTemporaryFileWithoutQueueingIt(t *testing.T) {
+	root := t.TempDir()
+	secondBucket := filepath.Join(root, "cache", "model_digest_r0", "abc", "de_g0")
+	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tempFile := filepath.Join(secondBucket, "0000000000000000.bin_1.tmp")
+	finalBlock := filepath.Join(secondBucket, "0000000000000000.bin")
+	writeFile(t, tempFile, "temporary")
+	writeFile(t, finalBlock, "final")
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(tempFile, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		HexBucketLen:            3,
+		FileAccessTimeThreshold: time.Hour,
+		EnableTmpCleanup:        true,
+		TmpFileMinAgeMinutes:    60,
+		DeletionBatchSize:       1,
+	}
+	fileQueue := make(chan string, 10)
+	cleaner := tmpfiles.NewTemporaryFileCleaner(cfg, filepath.Join(root, "cache"), nil, slog.New(slog.DiscardHandler), false, nil)
+
+	if err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		nil,
+		pending.NewPaths(),
+		&Stats{},
+		slog.New(slog.DiscardHandler),
+		cleaner,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(tempFile); !os.IsNotExist(err) {
+		t.Fatalf("stale temporary file still exists: %v", err)
+	}
+	if _, err := os.Stat(finalBlock); err != nil {
+		t.Fatalf("final block was removed: %v", err)
+	}
+	select {
+	case path := <-fileQueue:
+		t.Fatalf("temporary file was queued as a cache block: %q", path)
+	default:
 	}
 }
 
@@ -171,6 +232,7 @@ func TestScanOffersEmptyFirstBucketOnlyToOwner(t *testing.T) {
 		pending.NewPaths(),
 		&stats,
 		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +247,7 @@ func TestScanOffersEmptyFirstBucketOnlyToOwner(t *testing.T) {
 		pending.NewPaths(),
 		&stats,
 		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +291,7 @@ func TestScanOffersEmptyFlatRankDirectoryOnceAcrossCrawlers(t *testing.T) {
 			pending.NewPaths(),
 			&stats,
 			slog.New(slog.DiscardHandler),
+			testTmpCleaner(cfg, root),
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +334,7 @@ func TestWaitForQueueSlotBlocksWhileQueueIsFull(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 
-	if waitForQueueSlot(ctx, &atomic.Bool{}, fileQueue, 1, 10) {
+	if waitForQueueSlot(ctx, &atomic.Bool{}, fileQueue, 1, 10, nil) {
 		t.Fatal("expected the crawler to pause while the queue is at its minimum")
 	}
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
@@ -282,8 +346,57 @@ func TestWaitForQueueSlotStopsWhenContextIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if waitForQueueSlot(ctx, &atomic.Bool{}, make(chan string, 10), 10, 10) {
+	if waitForQueueSlot(ctx, &atomic.Bool{}, make(chan string, 10), 10, 10, nil) {
 		t.Fatal("expected no slot after the context is cancelled, even with free space")
+	}
+}
+
+func TestOfferFileTicksTemporaryCleanerWhileSendIsBlocked(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	if err := os.MkdirAll(cachePath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tempFile := filepath.Join(cachePath, "0000000000000000.bin_1.tmp")
+	coldFile := filepath.Join(cachePath, "0000000000000001.bin")
+	for _, path := range []string{tempFile, coldFile} {
+		writeFile(t, path, "data")
+		old := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		FileQueueMaxSize:        2,
+		FileQueueMinSize:        2,
+		FileAccessTimeThreshold: time.Hour,
+		DeletionBatchSize:       2,
+		EnableTmpCleanup:        true,
+		TmpFileMinAgeMinutes:    60,
+	}
+	tmpCleaner := tmpfiles.NewTemporaryFileCleaner(cfg, cachePath, nil, slog.New(slog.DiscardHandler), false, nil)
+	tmpCleaner.OnDiscovered(context.Background(), tempFile)
+	fileQueue := make(chan string, 1)
+	fileQueue <- "full"
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	offerFile(
+		ctx,
+		cfg,
+		coldFile,
+		&atomic.Bool{},
+		fileQueue,
+		pending.NewPaths(),
+		&Stats{},
+		tmpCleaner,
+	)
+
+	if _, err := os.Stat(tempFile); !os.IsNotExist(err) {
+		t.Fatalf("stale temporary file was not cleaned while the file send was blocked: %v", err)
 	}
 }
 
@@ -306,7 +419,8 @@ func TestScanStopsInsideRankDirWhenContextIsCancelled(t *testing.T) {
 	stats := Stats{}
 
 	processRankDir(ctx, cfg, filepath.Join(root, "cache", "model_digest_r0"), [2]uint64{0, 15},
-		&atomic.Bool{}, make(chan string, 10), make(chan string, 10), pending.NewPaths(), &stats)
+		&atomic.Bool{}, make(chan string, 10), make(chan string, 10), pending.NewPaths(), &stats,
+		testTmpCleaner(cfg, root))
 	if stats.Discovered != 0 {
 		t.Fatalf("discovered %d files after the context was cancelled", stats.Discovered)
 	}
@@ -326,7 +440,8 @@ func TestScanSkipsFoldersWhenDirectoryCleanupIsDisabled(t *testing.T) {
 	stats := Stats{}
 
 	if err := scan(context.Background(), cfg, filepath.Join(root, "cache"), [2]uint64{0, 15},
-		&atomic.Bool{}, make(chan string, 10), nil, pending.NewPaths(), &stats, slog.New(slog.DiscardHandler)); err != nil {
+		&atomic.Bool{}, make(chan string, 10), nil, pending.NewPaths(), &stats, slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root)); err != nil {
 		t.Fatal(err)
 	}
 	if stats.EmptyDirs != 0 {
@@ -371,6 +486,7 @@ func TestRepeatedScansDoNotQueuePendingPathTwice(t *testing.T) {
 			pendingPaths,
 			&stats,
 			slog.New(slog.DiscardHandler),
+			testTmpCleaner(cfg, root),
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -398,6 +514,7 @@ func TestRepeatedScansDoNotQueuePendingPathTwice(t *testing.T) {
 		pendingPaths,
 		&stats,
 		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -414,4 +531,8 @@ func writeFile(t *testing.T, path, contents string) {
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testTmpCleaner(cfg *config.Config, root string) *tmpfiles.TemporaryFileCleaner {
+	return tmpfiles.NewTemporaryFileCleaner(cfg, filepath.Join(root, "cache"), nil, slog.New(slog.DiscardHandler), false, nil)
 }
