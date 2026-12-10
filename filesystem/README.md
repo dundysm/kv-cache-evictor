@@ -76,7 +76,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 `FILE_QUEUE_MAXSIZE` keeps the upstream environment-variable name for compatibility; its flag is `--file-queue-max-size`.
 
 Time settings accept decimal values. For example, `TMP_FILE_MIN_AGE_MINUTES=0.5` means 30 seconds.
-`TMP_FILE_MIN_AGE_MINUTES=0` is invalid when cleanup is enabled because a newly created temporary file would be eligible immediately.
+`TMP_FILE_MIN_AGE_MINUTES=0` and negative values are invalid when cleanup is enabled because a newly created temporary file would be eligible immediately.
 The positive age is the safety margin; mtime age still cannot prove that a writer is gone.
 
 The service uses two filesystem timestamps:

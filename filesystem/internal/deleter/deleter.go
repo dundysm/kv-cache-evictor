@@ -292,10 +292,10 @@ func (d *Deleter) DeleteTemporaryFiles(
 			if ctx.Err() != nil {
 				return stats
 			}
+			if !isEligible(path) {
+				continue
+			}
 			if d.cfg.DryRun {
-				if !isEligible(path) {
-					continue
-				}
 				stats.Deleted++
 				logger.Debug("Dry-run temporary file deletion", slog.String("path", path))
 				continue

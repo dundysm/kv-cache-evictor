@@ -188,29 +188,42 @@ func scan(
 	logger *slog.Logger,
 	tmpCleaner *tmpfiles.TemporaryFileCleaner,
 ) error {
-	return filepath.WalkDir(cachePath, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if path == cachePath {
-				return walkErr
+	walk := func(temporaryFilesOnly bool) error {
+		return filepath.WalkDir(cachePath, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if path == cachePath {
+					return walkErr
+				}
+				logger.Debug("Cannot read directory", slog.String("path", path), slog.Any("error", walkErr))
+				return nil
 			}
-			logger.Debug("Cannot read directory", slog.String("path", path), slog.Any("error", walkErr))
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !entry.IsDir() || path == cachePath {
+				return nil
+			}
+
+			// processRankDir reads each directory once. It returns true for rank
+			// directories, including empty flat rank directories, so WalkDir does
+			// not traverse their contents again.
+			if processRankDir(
+				ctx, cfg, path, moduloRange, deletionActive, fileQueue, folderQueue,
+				pendingPaths, stats, tmpCleaner, temporaryFilesOnly,
+			) {
+				return fs.SkipDir
+			}
 			return nil
-		}
-		if err := ctx.Err(); err != nil {
+		})
+	}
+
+	if cfg.EnableTmpCleanup {
+		if err := walk(true); err != nil {
 			return err
 		}
-		if !entry.IsDir() || path == cachePath {
-			return nil
-		}
-
-		// processRankDir reads each directory once. It returns true for rank
-		// directories, including empty flat rank directories, so WalkDir does
-		// not traverse their contents again.
-		if processRankDir(ctx, cfg, path, moduloRange, deletionActive, fileQueue, folderQueue, pendingPaths, stats, tmpCleaner) {
-			return fs.SkipDir
-		}
-		return nil
-	})
+		tmpCleaner.Tick(ctx, false)
+	}
+	return walk(false)
 }
 
 func processRankDir(
@@ -224,6 +237,7 @@ func processRankDir(
 	pendingPaths *pending.Paths,
 	stats *Stats,
 	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+	temporaryFilesOnly bool,
 ) bool {
 	firstEntries, err := os.ReadDir(rankPath)
 	if err != nil {
@@ -282,7 +296,13 @@ func processRankDir(
 				}
 				path := filepath.Join(secondPath, binEntry.Name())
 				if binEntry.Type().IsRegular() && tmpfiles.IsBlockFile(binEntry.Name()) {
-					tmpCleaner.OnDiscovered(ctx, path)
+					hasBinFile = true // A fresh writer file keeps this bucket non-empty.
+					if temporaryFilesOnly {
+						tmpCleaner.OnDiscovered(ctx, path)
+					}
+					continue
+				}
+				if temporaryFilesOnly {
 					continue
 				}
 				if !strings.HasSuffix(binEntry.Name(), ".bin") {
@@ -291,11 +311,11 @@ func processRankDir(
 				hasBinFile = true
 				offerFile(ctx, cfg, path, deletionActive, fileQueue, pendingPaths, stats, tmpCleaner)
 			}
-			if !hasBinFile {
+			if !temporaryFilesOnly && !hasBinFile {
 				offerFolder(ctx, folderQueue, secondPath, cfg.DirCleanupTTL, stats)
 			}
 		}
-		if !hasSecondBucket {
+		if !temporaryFilesOnly && !hasSecondBucket {
 			offerFolder(ctx, folderQueue, firstPath, cfg.DirCleanupTTL, stats)
 		}
 	}
@@ -303,7 +323,7 @@ func processRankDir(
 	if !isRankDir {
 		return false
 	}
-	if !hasFirstBucket {
+	if !temporaryFilesOnly && !hasFirstBucket {
 		if modulo, ok := flatRankModulo(rankPath); ok && (modulo < moduloRange[0] || modulo > moduloRange[1]) {
 			return true
 		}

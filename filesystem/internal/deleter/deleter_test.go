@@ -241,6 +241,80 @@ func TestTemporaryFileDryRunStopsWhenContextIsCancelled(t *testing.T) {
 	}
 }
 
+func TestFreshTemporaryFileDoesNotConsumeDeletionLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 1,
+		TmpFileMinAgeMinutes:      60,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	deleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	stats := deleter.DeleteTemporaryFiles(context.Background(), []string{path}, nil, slog.New(slog.DiscardHandler))
+
+	if stats.SkippedRecent != 1 {
+		t.Fatalf("fresh temporary files skipped = %d, want 1", stats.SkippedRecent)
+	}
+	if !limiter.nextSlot.IsZero() {
+		t.Fatal("fresh temporary file consumed a deletion-rate slot")
+	}
+}
+
+func TestTemporaryFileTouchedWhileWaitingForLimitIsPreserved(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 5,
+		TmpFileMinAgeMinutes:      30,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	if err := limiter.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	touchResult := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() {
+		now := time.Now()
+		touchResult <- os.Chtimes(path, now, now)
+	})
+
+	deleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	stats := deleter.DeleteTemporaryFiles(context.Background(), []string{path}, nil, slog.New(slog.DiscardHandler))
+	if err := <-touchResult; err != nil {
+		t.Fatal(err)
+	}
+
+	if stats.Deleted != 0 || stats.SkippedRecent != 1 {
+		t.Fatalf("temporary-file stats = %+v, want one recently touched file skipped", stats)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("recently touched temporary file was removed: %v", err)
+	}
+}
+
 func TestFlushSkipsFileAccessedSinceQueued(t *testing.T) {
 	root := t.TempDir()
 	filePath := filepath.Join(root, "cache", "model_r0", "abc", "de_g0", "0000000000000000.bin")
