@@ -99,7 +99,8 @@ Probe files are handled by one crawler to avoid races.
 
 When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
 The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
-If that metadata cannot be read after retries, the service continues deleting files but disables event publishing.
+If that metadata cannot be read after retries, the service continues deleting files and skips the events of that model only.
+It reads that model's `config.json` again every 30 seconds and resumes its events once the file is readable. Events for other models are not affected.
 
 ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled
 by default. In standalone mode, set `events.networkPolicy.enabled` and list the
