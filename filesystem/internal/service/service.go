@@ -63,7 +63,9 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	defer cancel()
 
 	fileQueue := make(chan string, cfg.FileQueueMaxSize)
-	// A nil folder queue skips directory cleanup, including during dry runs.
+	// A nil folderQueue disables directory cleanup, including during dry runs.
+	// The crawler and deleter skip enqueueing when the queue is nil.
+	// The folder cleaner starts only when the queue is initialized.
 	var folderQueue chan string
 	if cfg.EnableDirCleanup && !cfg.DryRun {
 		folderQueue = make(chan string, cfg.FileQueueMaxSize)
