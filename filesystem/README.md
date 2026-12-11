@@ -54,7 +54,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `CACHE_DIRECTORY` | `--cache-directory` | `kv/model-cache/models` | Cache root below `PVC_MOUNT_PATH` |
 | `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85.0` | Mounted-filesystem usage percentage that starts cold-block deletion |
 | `TARGET_THRESHOLD` | `--target-threshold` | `70.0` | Mounted-filesystem usage percentage that stops cold-block deletion |
-| `DRY_RUN` | `--dry-run` | `false` | Log deletions without removing files |
+| `DRY_RUN` | `--dry-run` | `false` | Log file deletion decisions and retain cache files and directories |
 | `LOG_LEVEL` | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `NUM_CRAWLER_PROCESSES` | `--num-crawler-processes` | `8` | Crawler workers; must be a power of two from 1 to 16 |
 | `LOGGER_INTERVAL_SECONDS` | `--logger-interval-seconds` | `0.5` | Filesystem usage check interval; decimal seconds are allowed |
@@ -148,7 +148,7 @@ DRY_RUN=true \
 ./filesystem/bin/pvc-evictor
 ```
 
-`DRY_RUN=true` logs eligible files without removing them. After checking the reported files, either remove `DRY_RUN=true` or set it to `false`; `false` is the default.
+`DRY_RUN=true` logs eligible files and retains cache files and directories. After checking the reported files, either remove `DRY_RUN=true` or set it to `false`; `false` is the default.
 
 #### Example 3: Debug a dry run
 
