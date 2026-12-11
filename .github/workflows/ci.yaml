@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: ${{ env.MODULE_DIR }}/go.mod
           cache-dependency-path: ${{ env.MODULE_DIR }}/go.sum
