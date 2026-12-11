@@ -70,6 +70,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	}
 	deletionActive := &atomic.Bool{}
 	pendingFilePaths := pending.NewPaths()
+	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
 
 	var workers sync.WaitGroup
 	for workerID, moduloRange := range crawler.HexModuloRanges(cfg.NumCrawlerProcesses) {
@@ -86,6 +87,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 				folderQueue,
 				pendingFilePaths,
 				workerLogger,
+				deletionLimiter,
 			)
 		})
 	}
@@ -95,7 +97,8 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	})
 
 	startSupervisedWorker(runCtx, &workers, logger, "deleter", func(ctx context.Context) error {
-		return deleter.New(cfg, publisher, pendingFilePaths).Run(ctx, deletionActive, fileQueue, folderQueue, logger)
+		return deleter.NewWithLimiter(cfg, publisher, pendingFilePaths, deletionLimiter).
+			Run(ctx, deletionActive, fileQueue, folderQueue, logger)
 	})
 
 	if folderQueue != nil {
@@ -124,7 +127,7 @@ func waitForCacheRoot(ctx context.Context, path string, logger *slog.Logger) err
 
 		if !waiting {
 			logger.Warn(
-				"Waiting for vLLM cache root",
+				"Waiting for model server cache root",
 				slog.String("path", path),
 				slog.Duration("timeout", cacheRootWaitTimeoutValue),
 			)
