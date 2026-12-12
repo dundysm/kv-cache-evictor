@@ -497,7 +497,7 @@ func TestBlockHashFromPath(t *testing.T) {
 		{name: "xxhash 128-bit hash", file: "0123456789abcdeffedcba9876543210.bin", want: 0xfedcba9876543210, ok: true},
 		{name: "uppercase hex", file: "0123456789ABCDEFFEDCBA9876543210.bin", want: 0xfedcba9876543210, ok: true},
 		{name: "too short", file: "00000000000001.bin", ok: false},
-		{name: "odd length", file: "00000000000000001.bin", ok: false},
+		{name: "odd number of hex characters", file: "00000000000000001.bin", ok: false},
 		{name: "not hex", file: "000000000000000g0000000000000001.bin", ok: false},
 		{name: "wrong suffix", file: sha256Hex + ".tmp", ok: false},
 	}

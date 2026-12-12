@@ -306,7 +306,7 @@ const minBlockHashHexLen = 16
 // same way, with the last 16 hex characters of the name.
 func blockHashFromPath(path string) (uint64, bool) {
 	value, ok := strings.CutSuffix(filepath.Base(path), ".bin")
-	if !ok || len(value) < minBlockHashHexLen || len(value)%2 != 0 {
+	if !ok || len(value) < minBlockHashHexLen {
 		return 0, false
 	}
 	if _, err := hex.DecodeString(value); err != nil {
