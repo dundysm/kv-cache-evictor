@@ -173,6 +173,148 @@ func TestFlushDryRunKeepsFile(t *testing.T) {
 	}
 }
 
+func TestTemporaryFileDryRunDoesNotConsumeDeletionLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DryRun:                    true,
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 1,
+		TmpFileMinAgeMinutes:      30,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	deleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	stats := deleter.DeleteTemporaryFiles(context.Background(), []string{path}, nil, slog.New(slog.DiscardHandler))
+
+	if stats.Deleted != 1 {
+		t.Fatalf("dry-run deleted count = %d, want 1", stats.Deleted)
+	}
+	if !limiter.nextSlot.IsZero() {
+		t.Fatal("dry run consumed a deletion-rate slot")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("dry run removed the file: %v", err)
+	}
+}
+
+func TestTemporaryFileDryRunStopsWhenContextIsCancelled(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:         root,
+		CacheDirectory:       "cache",
+		DryRun:               true,
+		DeletionBatchSize:    1,
+		TmpFileMinAgeMinutes: 30,
+	}
+	deleter := New(cfg, nil, pending.NewPaths())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stats := deleter.DeleteTemporaryFiles(ctx, []string{path}, nil, slog.New(slog.DiscardHandler))
+
+	if stats.Deleted != 0 || stats.SkippedRecent != 0 || stats.Errors != 0 {
+		t.Fatalf("temporary-file stats after cancellation = %+v, want zero", stats)
+	}
+}
+
+func TestFreshTemporaryFileDoesNotConsumeDeletionLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 1,
+		TmpFileMinAgeMinutes:      60,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	deleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	stats := deleter.DeleteTemporaryFiles(context.Background(), []string{path}, nil, slog.New(slog.DiscardHandler))
+
+	if stats.SkippedRecent != 1 {
+		t.Fatalf("fresh temporary files skipped = %d, want 1", stats.SkippedRecent)
+	}
+	if !limiter.nextSlot.IsZero() {
+		t.Fatal("fresh temporary file consumed a deletion-rate slot")
+	}
+}
+
+func TestTemporaryFileTouchedWhileWaitingForLimitIsPreserved(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "cache", "0000000000000001.bin_1.tmp")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 5,
+		TmpFileMinAgeMinutes:      30,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	if err := limiter.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	touchResult := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() {
+		now := time.Now()
+		touchResult <- os.Chtimes(path, now, now)
+	})
+
+	deleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	stats := deleter.DeleteTemporaryFiles(context.Background(), []string{path}, nil, slog.New(slog.DiscardHandler))
+	if err := <-touchResult; err != nil {
+		t.Fatal(err)
+	}
+
+	if stats.Deleted != 0 || stats.SkippedRecent != 1 {
+		t.Fatalf("temporary-file stats = %+v, want one recently touched file skipped", stats)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("recently touched temporary file was removed: %v", err)
+	}
+}
+
 func TestFlushSkipsFileAccessedSinceQueued(t *testing.T) {
 	root := t.TempDir()
 	filePath := filepath.Join(root, "cache", "model_r0", "abc", "de_g0", "0000000000000000.bin")
@@ -312,34 +454,132 @@ func TestModelName(t *testing.T) {
 	}
 }
 
-func TestFlushDisablesEventsAfterMetadataRetries(t *testing.T) {
-	originalRetryDelay := metadataRetryDelay
-	metadataRetryDelay = 0
-	t.Cleanup(func() { metadataRetryDelay = originalRetryDelay })
-
-	root := t.TempDir()
-	bucket := filepath.Join(root, "cache", "model_r0", "abc", "de_g0")
+// writeCacheFile creates a block file under <cache>/<rankDir>/abc/de_g0 and
+// returns its path.
+func writeCacheFile(t *testing.T, cachePath, rankDir, name string) string {
+	t.Helper()
+	bucket := filepath.Join(cachePath, rankDir, "abc", "de_g0")
 	if err := os.MkdirAll(bucket, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	filePath := filepath.Join(bucket, "0000000000000001.bin")
-	if err := os.WriteFile(filePath, []byte("cache"), 0o600); err != nil {
+	path := filepath.Join(bucket, name)
+	if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+func writeModelConfig(t *testing.T, cachePath, modelDir, modelName string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cachePath, modelDir), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"model_name":"` + modelName + `"}`)
+	if err := os.WriteFile(filepath.Join(cachePath, modelDir, "config.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setMetadataDelays(t *testing.T, retry, recheck time.Duration) {
+	t.Helper()
+	originalRetry, originalRecheck := metadataRetryDelay, metadataRecheckDelay
+	metadataRetryDelay, metadataRecheckDelay = retry, recheck
+	t.Cleanup(func() { metadataRetryDelay, metadataRecheckDelay = originalRetry, originalRecheck })
+}
+
+func TestFlushKeepsOtherModelsEventsWhenOneConfigIsMissing(t *testing.T) {
+	setMetadataDelays(t, 0, time.Hour)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model-a_digest", "model-a")
+	missing := writeCacheFile(t, cachePath, "model-b_digest_r0", "0000000000000001.bin")
+	first := writeCacheFile(t, cachePath, "model-a_digest_r0", "0000000000000002.bin")
 
 	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
 	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
 	deleter, _ := newTestDeleter(cfg, publisher)
-	deleter.flush(context.Background(), []string{filePath}, make(chan string, 1), slog.New(slog.DiscardHandler))
+	logger := slog.New(slog.DiscardHandler)
+	deleter.flush(context.Background(), []string{missing, first}, make(chan string, 2), logger)
 
-	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
-		t.Fatalf("file still exists after deletion: %v", err)
+	for _, path := range []string{missing, first} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("file %s still exists after deletion: %v", path, err)
+		}
 	}
-	if deleter.publisher != nil {
-		t.Fatal("publisher remains enabled after metadata retries failed")
+	if got := publisher.hashes["model-a"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("model-a hashes after first batch = %v, want [2]", got)
 	}
+	if len(publisher.hashes) != 1 {
+		t.Fatalf("published hashes = %v, want only model-a", publisher.hashes)
+	}
+
+	// The later batch must not wait on model-b's config.json again before its
+	// recheck is due, and model-a must still get its events.
+	setMetadataDelays(t, time.Hour, time.Hour)
+	secondMissing := writeCacheFile(t, cachePath, "model-b_digest_r0", "0000000000000003.bin")
+	second := writeCacheFile(t, cachePath, "model-a_digest_r0", "0000000000000004.bin")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleter.flush(ctx, []string{secondMissing, second}, make(chan string, 2), logger)
+
+	if ctx.Err() != nil {
+		t.Fatal("second batch waited for model-b's config.json retries")
+	}
+	if got := publisher.hashes["model-a"]; len(got) != 2 || got[1] != 4 {
+		t.Fatalf("model-a hashes after second batch = %v, want [2 4]", got)
+	}
+	if _, ok := publisher.hashes["model-b"]; ok {
+		t.Fatalf("published model-b hashes without its config.json: %v", publisher.hashes["model-b"])
+	}
+}
+
+func TestFlushResumesModelEventsOnceConfigIsReadable(t *testing.T) {
+	setMetadataDelays(t, 0, 0)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	first := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000001.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	logger := slog.New(slog.DiscardHandler)
+	deleter.flush(context.Background(), []string{first}, make(chan string, 1), logger)
 	if len(publisher.hashes) != 0 {
-		t.Fatalf("published hashes = %v, want none", publisher.hashes)
+		t.Fatalf("published hashes = %v, want none before config.json exists", publisher.hashes)
+	}
+
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+	second := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000002.bin")
+	deleter.flush(context.Background(), []string{second}, make(chan string, 1), logger)
+
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("test-model hashes = %v, want [2]", got)
+	}
+}
+
+func TestFlushDoesNotWaitForConfigOutsideRankDirectory(t *testing.T) {
+	setMetadataDelays(t, time.Hour, time.Hour)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+	outside := writeCacheFile(t, cachePath, "not-a-rank-dir", "0000000000000001.bin")
+	inside := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000002.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleter.flush(ctx, []string{outside, inside}, make(chan string, 2), slog.New(slog.DiscardHandler))
+
+	if ctx.Err() != nil {
+		t.Fatal("flush waited for a config.json that a path outside a rank directory cannot have")
+	}
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
+		t.Fatalf("test-model hashes = %v, want [2]", got)
 	}
 }
 
@@ -372,6 +612,58 @@ func TestIntervalForRate(t *testing.T) {
 				t.Fatalf("intervalForRate(%v) = %d, must never be negative", test.rate, got)
 			}
 		})
+	}
+}
+
+func TestSharedDeletionLimiterAppliesAcrossDeleters(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	if err := os.MkdirAll(cachePath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(cachePath, "0000000000000001.bin_1.tmp")
+	second := filepath.Join(cachePath, "0000000000000002.bin_2.tmp")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte("temporary"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		DeletionBatchSize:         1,
+		DeletionMaxFilesPerSecond: 5,
+		TmpFileMinAgeMinutes:      30,
+	}
+	limiter := NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	firstDeleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	secondDeleter := NewWithLimiter(cfg, nil, pending.NewPaths(), limiter)
+	logger := slog.New(slog.DiscardHandler)
+
+	start := make(chan struct{})
+	results := make(chan TemporaryFileStats, 2)
+	go func() {
+		<-start
+		results <- firstDeleter.DeleteTemporaryFiles(context.Background(), []string{first}, nil, logger)
+	}()
+	go func() {
+		<-start
+		results <- secondDeleter.DeleteTemporaryFiles(context.Background(), []string{second}, nil, logger)
+	}()
+
+	started := time.Now()
+	close(start)
+	deleted := (<-results).Deleted + (<-results).Deleted
+	if deleted != 2 {
+		t.Fatalf("deleters removed %d files, want 2", deleted)
+	}
+	if elapsed := time.Since(started); elapsed < 100*time.Millisecond {
+		t.Fatalf("shared deletion limiter waited %v, want at least 100ms", elapsed)
 	}
 }
 
